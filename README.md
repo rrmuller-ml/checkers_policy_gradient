@@ -131,7 +131,7 @@ Rewards are +1 / -1 / 0 at the end of the game only. The batch also records the 
 | `--is-clip LO HI` | importance sampling: weight each action by `w = pi(a|s) / mu(a|s)` clipped to `[LO, HI]` (mu = the stale policy), treated as a constant |
 | `--score-center` | score centering: subtract `E_{a'~mu}[clip(w(a')) * grad log pi(a'|s)]` from each action's score, summing over every legal action at that state |
 | `--baseline` | advantage `A_t = G_t - mean(G)` over the batch, used in place of `G_t` by the loss and by `--delight` |
-| `--delight ETA` | delight gate: multiply each action's term by `sigmoid(-log pi(a|s) * A_t / ETA)` (surprise times advantage), treated as a constant |
+| `--delight ETA` | delight gate ([Osband, 2026](https://arxiv.org/abs/2603.14608)): multiply each action's term by `sigmoid(-log pi(a|s) * A_t / ETA)` (surprise times advantage), treated as a constant |
 | `--eval-every`, `--eval-games` | evaluate against random (sampled moves and top move) |
 | `--eval-ref` | also evaluate against this checkpoint (sampling its moves) |
 | `--save`, `--save-best` | final checkpoint / best checkpoint by eval win rate |
@@ -140,7 +140,7 @@ Every log line has the batch's training win rate, mean return, mean IS ratio and
 
 Without clipping, the centering term is exactly zero: `E_mu[w * grad log pi] = sum_a grad pi(a) = grad 1 = 0`. It only changes the gradient for actions where the clip binds.
 
-The delight gate uses the surprise `-log pi(a|s)` under the policy being trained, not the behaviour policy. With a positive advantage, a surprising action gets a gate near 1 (pushed up at full strength); with a negative one, near 0 (a rare bad action is barely pushed down). A zero advantage, or a likely action, gives 1/2. ETA sets how sharp the gate is: as ETA grows the gate tends to a constant 1/2, and as ETA shrinks it becomes a hard switch that only updates actions with a positive advantage. The batch baseline includes each action's own return in the mean, which adds a bias of order 1/B (negligible at B = 256).
+The delight gate follows *Delightful Policy Gradient* (Ian Osband, 2026, [arXiv:2603.14608](https://arxiv.org/abs/2603.14608); Reinforcement Learning Journal / RLC 2026), which gates each score term with `sigmoid(chi / eta)` where the delight `chi` is the advantage times the surprisal of the action. The delight gate here uses the surprise `-log pi(a|s)` under the policy being trained, not the behaviour policy. With a positive advantage, a surprising action gets a gate near 1 (pushed up at full strength); with a negative one, near 0 (a rare bad action is barely pushed down). A zero advantage, or a likely action, gives 1/2. ETA sets how sharp the gate is: as ETA grows the gate tends to a constant 1/2, and as ETA shrinks it becomes a hard switch that only updates actions with a positive advantage. The batch baseline includes each action's own return in the mean, which adds a bias of order 1/B (negligible at B = 256).
 
 ## Trained models
 
@@ -278,7 +278,7 @@ python plot_compare.py "$(seeds onpolicy):on-policy" "$(seeds lag100):stale 100,
 
 ### Delight and a batch baseline against the self-play model
 
-Same setup as above, staleness 100, no IS. Delight with the raw return as advantage, then with the batch baseline across a sweep of ETA, plus the baseline alone as a control (the ETA = infinity end of the sweep):
+Same setup as above, staleness 100, no IS. Delight ([Osband, 2026](https://arxiv.org/abs/2603.14608)) with the raw return as advantage, then with the batch baseline across a sweep of ETA, plus the baseline alone as a control (the ETA = infinity end of the sweep):
 
 ```bash
 O=checkpoints/mlp_selfplay2_best.pt
