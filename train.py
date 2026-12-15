@@ -70,9 +70,18 @@ def to_batch(steps):
     }
 
 
-def compute_loss(net, batch, is_clip=None, center=False):
+def delight_gate(log_probs, advantages, eta=1.0):
+    """Delight gate: sigmoid(surprise * advantage / eta), surprise = -log pi(a|s)
+    under the policy being trained. Treated as a constant (no gradient)."""
+    surprise = -log_probs.detach()
+    return torch.sigmoid(surprise * advantages / eta)
+
+
+def compute_loss(net, batch, is_clip=None, center=False, delight_eta=None):
     """Your loss here. ``is_clip=(lo, hi)`` turns on clipped importance sampling;
-    ``center=True`` turns on score centering (needs batch["behaviour_probs"]).
+    ``center=True`` turns on score centering (needs batch["behaviour_probs"]);
+    ``delight_eta`` turns on the delight gate with temperature eta.
+    The advantage is batch["advantages"] if present (e.g. baseline-subtracted), else the return.
 
     Useful pieces:
         dist = net.distribution(batch["obs"], batch["mask"])   # softmax over valid actions only
@@ -82,6 +91,7 @@ def compute_loss(net, batch, is_clip=None, center=False):
     """
     dist = net.distribution(batch["obs"], batch["mask"])
     log_probs = dist.log_prob(batch["actions"])
+    adv = batch.get("advantages", batch["returns"])
     if is_clip is None:
         weight = torch.ones_like(log_probs)
     else:
@@ -100,7 +110,20 @@ def compute_loss(net, batch, is_clip=None, center=False):
         coef = mu if is_clip is None else torch.clamp(pi, min=is_clip[0] * mu, max=is_clip[1] * mu)
         all_log_probs = torch.where(batch["mask"], dist.logits, torch.zeros_like(dist.logits))
         score = score - (coef * all_log_probs).sum(-1)
-    return -(batch["returns"] * score).mean()
+    if delight_eta is not None:
+        # delight: scale each action's term by sigmoid(surprise * advantage / eta),
+        # surprise = -log pi(a|s) under the current policy, advantage A_t (G_t, or G_t - baseline).
+        # Surprising good actions are pushed up more, surprising bad actions pushed down less.
+        score = score * delight_gate(log_probs, adv, delight_eta)
+    return -(adv * score).mean()
+
+
+@torch.no_grad()
+def delight_stats(net, batch, eta):
+    """Mean delight gate and the mean surprise -log pi(a|s) of the actions taken."""
+    log_probs = net.distribution(batch["obs"], batch["mask"]).log_prob(batch["actions"])
+    adv = batch.get("advantages", batch["returns"])
+    return delight_gate(log_probs, adv, eta).mean().item(), (-log_probs).mean().item()
 
 
 @torch.no_grad()
@@ -154,6 +177,11 @@ def main():
                    help="importance-sampling correction with ratios clipped to [LO, HI], e.g. 0.5 2.0")
     p.add_argument("--score-center", action="store_true",
                    help="subtract E_{a~behaviour}[clip(w) dlog pi(a)] from each action's score")
+    p.add_argument("--delight", type=float, metavar="ETA",
+                   help="delight gate: weight each action by sigmoid(-log pi(a|s) * A_t / ETA), e.g. 3.0; "
+                        "A_t = G_t, or G_t minus the batch mean with --baseline")
+    p.add_argument("--baseline", action="store_true",
+                   help="advantage = G_t minus the batch-mean return (used by the loss and the delight gate)")
     p.add_argument("--save-best", help="save the checkpoint with the best eval win rate here (vs ref if given, else vs random greedy)")
     args = p.parse_args()
 
@@ -207,12 +235,16 @@ def main():
         #    next batch. Returns were computed over full episodes, so they stay correct.
         batch = to_batch(buffer[: args.batch_size])
 
+        if args.baseline:
+            batch["advantages"] = batch["returns"] - batch["returns"].mean()
+
         # 3) one gradient step per batch
         if args.score_center:
             with torch.no_grad():
                 batch["behaviour_probs"] = behaviour.distribution(batch["obs"], batch["mask"]).probs
         is_mean, is_clipped = is_stats(net, batch, args.is_clip)
-        loss = compute_loss(net, batch, args.is_clip, args.score_center)
+        delight = delight_stats(net, batch, args.delight) if args.delight is not None else None
+        loss = compute_loss(net, batch, args.is_clip, args.score_center, args.delight)
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
@@ -221,6 +253,7 @@ def main():
             f"iter {it:4d} | loss {loss.item():+.4f} | games {games:3d} | "
             f"train win {wins / max(games, 1):.0%} | mean return {batch['returns'].mean():+.3f} | "
             f"IS ratio mean {is_mean:.3f} clipped {is_clipped:.0%}"
+            + (f" | delight gate {delight[0]:.3f} surprise {delight[1]:.2f}" if delight else "")
         )
         if args.opponent == "self" and it % args.opponent_update_every == 0:
             env.opponent = frozen_self()

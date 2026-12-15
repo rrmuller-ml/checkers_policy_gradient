@@ -23,7 +23,7 @@ All commands below assume the virtualenv is active and are run from the repo roo
 | [checkers/value.py](checkers/value.py) | one-hidden-layer value network V(s) |
 | [checkers/search.py](checkers/search.py) | depth-limited search guided by the policy and value nets |
 | [checkers/ui.py](checkers/ui.py) | pygame UI |
-| [train.py](train.py) | REINFORCE training, self-play, stale rollouts, clipped IS, score centering |
+| [train.py](train.py) | REINFORCE training, self-play, stale rollouts, clipped IS, score centering, batch baseline, delight gate |
 | [train_value.py](train_value.py) | fits the value network for a frozen policy |
 | [compare_search.py](compare_search.py) | plain policy vs search agents, head to head |
 | [plot_training.py](plot_training.py), [plot_compare.py](plot_compare.py) | training curves for one run / several settings averaged over seeds |
@@ -130,13 +130,17 @@ Rewards are +1 / -1 / 0 at the end of the game only. The batch also records the 
 | `--stale-k K` | play the training games with the policy snapshot from K iterations ago (snapshots every `--snapshot-every`, default 5; staleness stays between K and K+4) |
 | `--is-clip LO HI` | importance sampling: weight each action by `w = pi(a|s) / mu(a|s)` clipped to `[LO, HI]` (mu = the stale policy), treated as a constant |
 | `--score-center` | score centering: subtract `E_{a'~mu}[clip(w(a')) * grad log pi(a'|s)]` from each action's score, summing over every legal action at that state |
+| `--baseline` | advantage `A_t = G_t - mean(G)` over the batch, used in place of `G_t` by the loss and by `--delight` |
+| `--delight ETA` | delight gate ([Osband, 2026](https://arxiv.org/abs/2603.14608)): multiply each action's term by `sigmoid(-log pi(a|s) * A_t / ETA)` (surprise times advantage), treated as a constant |
 | `--eval-every`, `--eval-games` | evaluate against random (sampled moves and top move) |
 | `--eval-ref` | also evaluate against this checkpoint (sampling its moves) |
 | `--save`, `--save-best` | final checkpoint / best checkpoint by eval win rate |
 
-Every log line has the batch's training win rate, mean return, mean IS ratio and the fraction of actions whose ratio was clipped.
+Every log line has the batch's training win rate, mean return, mean IS ratio and the fraction of actions whose ratio was clipped; with `--delight`, also the mean gate and the mean surprise `-log pi(a|s)` of the actions taken.
 
 Without clipping, the centering term is exactly zero: `E_mu[w * grad log pi] = sum_a grad pi(a) = grad 1 = 0`. It only changes the gradient for actions where the clip binds.
+
+The delight gate follows *Delightful Policy Gradient* (Ian Osband, 2026, [arXiv:2603.14608](https://arxiv.org/abs/2603.14608); Reinforcement Learning Journal / RLC 2026), which gates each score term with `sigmoid(chi / eta)` where the delight `chi` is the advantage times the surprisal of the action. The delight gate here uses the surprise `-log pi(a|s)` under the policy being trained, not the behaviour policy. With a positive advantage, a surprising action gets a gate near 1 (pushed up at full strength); with a negative one, near 0 (a rare bad action is barely pushed down). A zero advantage, or a likely action, gives 1/2. ETA sets how sharp the gate is: as ETA grows the gate tends to a constant 1/2, and as ETA shrinks it becomes a hard switch that only updates actions with a positive advantage. The batch baseline includes each action's own return in the mean, which adds a bias of order 1/B (negligible at B = 256).
 
 ## Trained models
 
@@ -270,6 +274,65 @@ python plot_compare.py "$(seeds onpolicy):on-policy" "$(seeds lag100):stale 100,
   "$(seeds lag100_is):stale 100, IS clip [0.5, 2]" "$(seeds lag100_is_center):stale 100, IS clip [0.5, 2] + score centering" \
   --short on-policy stale "stale+IS" "IS+center" --eval sampled-ref --opponent-name "self-play best" --max-iter 400 \
   --title "Training against the self-play model, up to iteration 400 (3 seeds)" -o $D/compare_400.png
+```
+
+### Delight and a batch baseline against the self-play model
+
+Same setup as above, staleness 100, no IS. Delight ([Osband, 2026](https://arxiv.org/abs/2603.14608)) with the raw return as advantage, then with the batch baseline across a sweep of ETA, plus the baseline alone as a control (the ETA = infinity end of the sweep):
+
+```bash
+O=checkpoints/mlp_selfplay2_best.pt
+C="--iters 400 -B 256 --eval-every 50 --eval-games 200 --opponent $O --eval-ref $O --stale-k 100"
+D=checkpoints/vs_sp2
+for s in 0 1 2; do
+  python train.py $C --seed $s --delight 1.0 --save $D/lag100_delight_s$s.pt > $D/lag100_delight_s${s}_log.txt
+  python train.py $C --seed $s --baseline --save $D/lag100_base_s$s.pt > $D/lag100_base_s${s}_log.txt
+  python train.py $C --seed $s --baseline --delight 1.0 --save $D/lag100_delight_base_s$s.pt > $D/lag100_delight_base_s${s}_log.txt
+  for e in 0.1 0.3 3 10; do
+    python train.py $C --seed $s --baseline --delight $e --save $D/lag100_delight_base_eta${e}_s$s.pt > $D/lag100_delight_base_eta${e}_s${s}_log.txt
+  done
+done
+```
+
+Win rate vs `mlp_selfplay2_best`, sampled moves, at iteration 400:
+
+| setting (staleness 100) | seeds 0, 1, 2 | mean |
+|---|---|---|
+| delight, ETA = 1, no baseline | 12%, 12%, 12% | 12% |
+| baseline only (gate = 1/2) | 14%, 46%, 26% | 29% |
+| baseline + delight, ETA = 0.1 | 44%, 31%, 36% | 37% |
+| baseline + delight, ETA = 0.3 | 26%, 28%, 40% | 31% |
+| baseline + delight, ETA = 1 | 26%, 29%, 31% | 29% |
+| baseline + delight, ETA = 3 | 47%, 44%, 55% | **49%** |
+| baseline + delight, ETA = 10 | 35%, 38%, 55% | 43% |
+
+- Without a baseline the advantage is the raw return, which is negative for most actions (the agent loses about 85% of its training games early on), so the gate sits around 0.3 and delight slowly declines.
+- The baseline alone learns fast and then collapses (46% mean at iteration 200, 8% at 350). Delight with the baseline is slower but stays stable across seeds.
+- ETA = 3 is the best final result and is still rising at iteration 400. ETA = 10 peaks higher (66% at iteration 250) and then falls back, like the baseline alone. Small ETA learns slowly. With 3 seeds, differences between neighbouring ETA values may be noise.
+
+![Delight ETA sweep with batch baseline, 3 seeds](checkpoints/vs_sp2/compare_400_delight_eta.png)
+
+All corrections at staleness 100 in one figure. Only IS + centering keeps closing the gap to on-policy; baseline + delight (ETA = 3) is the best of the methods without IS:
+
+![All corrections at staleness 100 vs on-policy, 3 seeds](checkpoints/vs_sp2/compare_400_all.png)
+
+```bash
+D=checkpoints/vs_sp2; seeds(){ echo "$D/$1_s0_log.txt,$D/$1_s1_log.txt,$D/$1_s2_log.txt"; }
+python plot_compare.py "$(seeds lag100_delight_base_eta0.1):delight + baseline, eta = 0.1" "$(seeds lag100_delight_base):delight + baseline, eta = 1" \
+  "$(seeds lag100_delight_base_eta3):delight + baseline, eta = 3" "$(seeds lag100_delight_base_eta10):delight + baseline, eta = 10" \
+  "$(seeds lag100_base):baseline only (gate = 1/2, eta = inf)" \
+  --short "eta 0.1" "eta 1" "eta 3" "eta 10" "eta inf" --eval sampled-ref --opponent-name "self-play best" --max-iter 400 \
+  --title "Delight eta sweep, staleness 100 + batch baseline, vs self-play model (3 seeds)" -o $D/compare_400_delight_eta.png
+python plot_compare.py "$(seeds lag100_base):stale 100, batch baseline" "$(seeds lag100):stale 100, no correction" \
+  "$(seeds lag100_is):stale 100, IS clip [0.5, 2]" "$(seeds lag100_is_center):stale 100, IS clip [0.5, 2] + score centering" \
+  "$(seeds lag100_delight_base_eta3):stale 100, batch baseline + delight (eta = 3)" "$(seeds onpolicy):on-policy (reference)" \
+  --short baseline "no corr." IS "IS+center" "base+delight" on-policy --eval sampled-ref --opponent-name "self-play best" --max-iter 400 \
+  --title "Off-policy corrections at staleness 100 vs on-policy, against the self-play model (3 seeds)" -o $D/compare_400_all.png
+python plot_compare.py "$(seeds onpolicy):on-policy" "$(seeds lag100_base):stale 100, batch baseline, no IS" \
+  "$(seeds lag100_delight_base):stale 100, delight (eta = 1) + batch baseline" "$(seeds lag100_is_center):stale 100, IS clip [0.5, 2] + score centering" \
+  "$(seeds lag100_delight):stale 100, delight (eta = 1), no baseline" \
+  --short on-policy baseline "delight+base" "IS+center" delight --eval sampled-ref --opponent-name "self-play best" --max-iter 400 \
+  --title "Delight with a batch baseline, against the self-play model (3 seeds)" -o $D/compare_400_delight_baseline.png
 ```
 
 In every staleness plot, the training games of stale runs are played by the old policy, so their mean return (bottom panel) lags for that reason alone; the eval win rate (top panel) is the fair comparison.
