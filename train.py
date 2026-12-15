@@ -178,7 +178,8 @@ def main():
     p.add_argument("--score-center", action="store_true",
                    help="subtract E_{a~behaviour}[clip(w) dlog pi(a)] from each action's score")
     p.add_argument("--delight", type=float, metavar="ETA",
-                   help="delight gate: weight each action by sigmoid(-log pi(a|s) * G_t / ETA), e.g. 1.0")
+                   help="delight gate: weight each action by sigmoid(-log pi(a|s) * A_t / ETA), e.g. 3.0; "
+                        "A_t = G_t, or G_t minus the batch mean with --baseline")
     p.add_argument("--baseline", action="store_true",
                    help="advantage = G_t minus the batch-mean return (used by the loss and the delight gate)")
     p.add_argument("--save-best", help="save the checkpoint with the best eval win rate here (vs ref if given, else vs random greedy)")
