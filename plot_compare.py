@@ -13,8 +13,8 @@ import numpy as np
 
 from plot_training import AQUA, BLUE, ORANGE, SURFACE, TEXT, TEXT_2, parse, rolling, style
 
-COLORS = (BLUE, ORANGE, AQUA, "#eda100")  # categorical slots 1-4, validated together
-MARKERS = ("o", "s", "D", "^")
+COLORS = (BLUE, ORANGE, AQUA, "#eda100", "#e24d8b")  # categorical slots 1-5, validated together
+MARKERS = ("o", "s", "D", "^", "v")
 
 
 def spaced_labels(ax, x, items, top, gap):
