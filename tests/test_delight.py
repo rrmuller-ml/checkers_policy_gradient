@@ -39,3 +39,22 @@ def test_delight_gate_direction():
     gate = delight_gate(lp, torch.tensor([1.0, -1.0, 0.0]))
     assert gate[0] > 0.5 > gate[1]
     assert torch.isclose(gate[2], torch.tensor(0.5))
+
+
+def test_baseline_advantage_used_by_loss_and_gate():
+    torch.manual_seed(0)
+    net = MLPPolicyNet(size=8, hidden=32)
+    batch = _batch(net)
+    batch["advantages"] = batch["returns"] - batch["returns"].mean()
+
+    net.zero_grad()
+    compute_loss(net, batch, delight_eta=1.0).backward()
+    got = [p.grad.clone() for p in net.parameters()]
+
+    log_probs = net.distribution(batch["obs"], batch["mask"]).log_prob(batch["actions"])
+    adv = batch["advantages"]
+    gate = torch.sigmoid(-log_probs.detach() * adv)
+    net.zero_grad()
+    (-(gate * adv * log_probs).mean()).backward()
+    for g, p in zip(got, net.parameters()):
+        assert torch.allclose(g, p.grad, atol=1e-6)
